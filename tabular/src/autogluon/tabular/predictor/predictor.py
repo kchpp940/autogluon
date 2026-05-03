@@ -2842,6 +2842,7 @@ class TabularPredictor:
             sample_weight = data[self.sample_weight]
         else:
             sample_weight = None
+
         return self.evaluate_predictions(
             y_true=data[self.label],
             y_pred=y_pred,

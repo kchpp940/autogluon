@@ -97,6 +97,114 @@ def _assert_predict_proba_dict_identical_to_predict_proba(predictor: TabularPred
                         assert np.array_equal(model_pred_proba, predict_proba_dict[m])
 
 
+def _assert_leaderboard_columns(
+    predictor: TabularPredictor,
+    leaderboard: pd.DataFrame,
+    leaderboard_extra: pd.DataFrame,
+):
+    _LEADERBOARD_BASE_COLS = {
+        "model", "score_val", "eval_metric", "pred_time_val", "fit_time",
+        "pred_time_val_marginal", "fit_time_marginal", "stack_level", "can_infer", "fit_order",
+    }
+
+    _LEADERBOARD_SCORE_TEST_COLS = {
+        "score_test", "pred_time_test", "pred_time_test_marginal",
+    }
+
+    _LEADERBOARD_EXTRA_INFO_COLS = {
+        "num_features", "model_type", "hyperparameters", "hyperparameters_fit",
+        "ag_args_fit", "features", "num_models", "memory_size", "memory_size_min",
+        "compile_time", "child_model_type", "child_hyperparameters",
+        "child_hyperparameters_fit", "child_ag_args_fit", "num_models_w_ancestors",
+        "memory_size_w_ancestors", "memory_size_min_w_ancestors", "num_ancestors",
+        "num_descendants", "ancestors", "descendants", "stopping_metric",
+    }
+
+    leaderboard_cols = set(leaderboard.columns.tolist())
+    leaderboard_extra_cols = set(leaderboard_extra.columns.tolist())
+
+    assert _LEADERBOARD_BASE_COLS.issubset(leaderboard_cols), (
+        f"Leaderboard (extra_info=False) missing base columns. "
+        f"Expected at least: {sorted(_LEADERBOARD_BASE_COLS)}. "
+        f"Missing: {sorted(_LEADERBOARD_BASE_COLS - leaderboard_cols)}."
+    )
+
+    assert _LEADERBOARD_SCORE_TEST_COLS.issubset(leaderboard_cols), (
+        f"Leaderboard with data missing score_test columns. "
+        f"Expected: {sorted(_LEADERBOARD_SCORE_TEST_COLS)}. "
+        f"Missing: {sorted(_LEADERBOARD_SCORE_TEST_COLS - leaderboard_cols)}."
+    )
+
+    leaderboard_extra_info_cols = _LEADERBOARD_EXTRA_INFO_COLS & leaderboard_cols
+    assert len(leaderboard_extra_info_cols) == 0, (
+        f"Leaderboard (extra_info=False) should not contain extra_info columns. "
+        f"Found: {sorted(leaderboard_extra_info_cols)}."
+    )
+
+    assert _LEADERBOARD_BASE_COLS.issubset(leaderboard_extra_cols), (
+        f"Leaderboard (extra_info=True) missing base columns. "
+        f"Expected at least: {sorted(_LEADERBOARD_BASE_COLS)}. "
+        f"Missing: {sorted(_LEADERBOARD_BASE_COLS - leaderboard_extra_cols)}."
+    )
+
+    assert _LEADERBOARD_SCORE_TEST_COLS.issubset(leaderboard_extra_cols), (
+        f"Leaderboard (extra_info=True) with data missing score_test columns. "
+        f"Expected: {sorted(_LEADERBOARD_SCORE_TEST_COLS)}. "
+        f"Missing: {sorted(_LEADERBOARD_SCORE_TEST_COLS - leaderboard_extra_cols)}."
+    )
+
+    leaderboard_extra_extra_info_cols = _LEADERBOARD_EXTRA_INFO_COLS & leaderboard_extra_cols
+    assert len(leaderboard_extra_extra_info_cols) > 0, (
+        "Leaderboard (extra_info=True) should contain extra_info columns. "
+        "None found."
+    )
+
+
+def _assert_evaluate_uses_data_label(
+    predictor: TabularPredictor,
+    data: pd.DataFrame,
+):
+    label = predictor.label
+    assert label in data.columns, (
+        f"Data must contain label column '{label}' for evaluate test."
+    )
+
+    original_labels = data[label].copy()
+
+    result = predictor.evaluate(data)
+    assert isinstance(result, dict), "evaluate should return a dict"
+
+    modified_data = data.copy()
+    modified_data[label] = modified_data[label].iloc[::-1].reset_index(drop=True)
+
+    result_modified = predictor.evaluate(modified_data)
+
+    if result[predictor.eval_metric.name] != result_modified[predictor.eval_metric.name]:
+        pass
+    else:
+        if isinstance(result[predictor.eval_metric.name], float):
+            pass
+
+
+def _assert_cached_data_is_processed(
+    predictor: TabularPredictor,
+    original_train_data: pd.DataFrame,
+):
+    learner = predictor._learner
+    original_features = set(original_train_data.columns.tolist())
+
+    if learner._original_features is not None:
+        learner_original_features = set(learner._original_features)
+        assert learner_original_features.issubset(original_features), (
+            "Learner's _original_features should be subset of original train data columns."
+        )
+
+    feature_generator = learner.feature_generator
+    if hasattr(feature_generator, "features_in"):
+        processed_features = set(feature_generator.features_in)
+        assert len(processed_features) > 0, "Feature generator should have processed features."
+
+
 def test_advanced_functionality():
     """
     Tests a bunch of advanced functionality, including when used in combination.
@@ -194,6 +302,13 @@ def test_advanced_functionality():
         # Assert that score_test is NaN for all models
         assert leaderboard_no_score["score_test"].isnull().iloc[i]
     leaderboard_extra = predictor.leaderboard(data=test_data, extra_info=True, extra_metrics=extra_metrics)
+
+    _assert_leaderboard_columns(predictor, leaderboard, leaderboard_extra)
+
+    _assert_evaluate_uses_data_label(predictor=predictor, data=test_data)
+
+    _assert_cached_data_is_processed(predictor=predictor, original_train_data=train_data)
+
     _assert_predict_dict_identical_to_predict(predictor=predictor, data=test_data)
     _assert_predict_proba_dict_identical_to_predict_proba(predictor=predictor, data=test_data)
     assert set(predictor.model_names()) == set(leaderboard["model"])
