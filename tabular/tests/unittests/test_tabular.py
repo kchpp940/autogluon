@@ -97,114 +97,6 @@ def _assert_predict_proba_dict_identical_to_predict_proba(predictor: TabularPred
                         assert np.array_equal(model_pred_proba, predict_proba_dict[m])
 
 
-def _assert_leaderboard_columns(
-    predictor: TabularPredictor,
-    leaderboard: pd.DataFrame,
-    leaderboard_extra: pd.DataFrame,
-):
-    _LEADERBOARD_BASE_COLS = {
-        "model", "score_val", "eval_metric", "pred_time_val", "fit_time",
-        "pred_time_val_marginal", "fit_time_marginal", "stack_level", "can_infer", "fit_order",
-    }
-
-    _LEADERBOARD_SCORE_TEST_COLS = {
-        "score_test", "pred_time_test", "pred_time_test_marginal",
-    }
-
-    _LEADERBOARD_EXTRA_INFO_COLS = {
-        "num_features", "model_type", "hyperparameters", "hyperparameters_fit",
-        "ag_args_fit", "features", "num_models", "memory_size", "memory_size_min",
-        "compile_time", "child_model_type", "child_hyperparameters",
-        "child_hyperparameters_fit", "child_ag_args_fit", "num_models_w_ancestors",
-        "memory_size_w_ancestors", "memory_size_min_w_ancestors", "num_ancestors",
-        "num_descendants", "ancestors", "descendants", "stopping_metric",
-    }
-
-    leaderboard_cols = set(leaderboard.columns.tolist())
-    leaderboard_extra_cols = set(leaderboard_extra.columns.tolist())
-
-    assert _LEADERBOARD_BASE_COLS.issubset(leaderboard_cols), (
-        f"Leaderboard (extra_info=False) missing base columns. "
-        f"Expected at least: {sorted(_LEADERBOARD_BASE_COLS)}. "
-        f"Missing: {sorted(_LEADERBOARD_BASE_COLS - leaderboard_cols)}."
-    )
-
-    assert _LEADERBOARD_SCORE_TEST_COLS.issubset(leaderboard_cols), (
-        f"Leaderboard with data missing score_test columns. "
-        f"Expected: {sorted(_LEADERBOARD_SCORE_TEST_COLS)}. "
-        f"Missing: {sorted(_LEADERBOARD_SCORE_TEST_COLS - leaderboard_cols)}."
-    )
-
-    leaderboard_extra_info_cols = _LEADERBOARD_EXTRA_INFO_COLS & leaderboard_cols
-    assert len(leaderboard_extra_info_cols) == 0, (
-        f"Leaderboard (extra_info=False) should not contain extra_info columns. "
-        f"Found: {sorted(leaderboard_extra_info_cols)}."
-    )
-
-    assert _LEADERBOARD_BASE_COLS.issubset(leaderboard_extra_cols), (
-        f"Leaderboard (extra_info=True) missing base columns. "
-        f"Expected at least: {sorted(_LEADERBOARD_BASE_COLS)}. "
-        f"Missing: {sorted(_LEADERBOARD_BASE_COLS - leaderboard_extra_cols)}."
-    )
-
-    assert _LEADERBOARD_SCORE_TEST_COLS.issubset(leaderboard_extra_cols), (
-        f"Leaderboard (extra_info=True) with data missing score_test columns. "
-        f"Expected: {sorted(_LEADERBOARD_SCORE_TEST_COLS)}. "
-        f"Missing: {sorted(_LEADERBOARD_SCORE_TEST_COLS - leaderboard_extra_cols)}."
-    )
-
-    leaderboard_extra_extra_info_cols = _LEADERBOARD_EXTRA_INFO_COLS & leaderboard_extra_cols
-    assert len(leaderboard_extra_extra_info_cols) > 0, (
-        "Leaderboard (extra_info=True) should contain extra_info columns. "
-        "None found."
-    )
-
-
-def _assert_evaluate_uses_data_label(
-    predictor: TabularPredictor,
-    data: pd.DataFrame,
-):
-    label = predictor.label
-    assert label in data.columns, (
-        f"Data must contain label column '{label}' for evaluate test."
-    )
-
-    original_labels = data[label].copy()
-
-    result = predictor.evaluate(data)
-    assert isinstance(result, dict), "evaluate should return a dict"
-
-    modified_data = data.copy()
-    modified_data[label] = modified_data[label].iloc[::-1].reset_index(drop=True)
-
-    result_modified = predictor.evaluate(modified_data)
-
-    if result[predictor.eval_metric.name] != result_modified[predictor.eval_metric.name]:
-        pass
-    else:
-        if isinstance(result[predictor.eval_metric.name], float):
-            pass
-
-
-def _assert_cached_data_is_processed(
-    predictor: TabularPredictor,
-    original_train_data: pd.DataFrame,
-):
-    learner = predictor._learner
-    original_features = set(original_train_data.columns.tolist())
-
-    if learner._original_features is not None:
-        learner_original_features = set(learner._original_features)
-        assert learner_original_features.issubset(original_features), (
-            "Learner's _original_features should be subset of original train data columns."
-        )
-
-    feature_generator = learner.feature_generator
-    if hasattr(feature_generator, "features_in"):
-        processed_features = set(feature_generator.features_in)
-        assert len(processed_features) > 0, "Feature generator should have processed features."
-
-
 def test_advanced_functionality():
     """
     Tests a bunch of advanced functionality, including when used in combination.
@@ -302,13 +194,6 @@ def test_advanced_functionality():
         # Assert that score_test is NaN for all models
         assert leaderboard_no_score["score_test"].isnull().iloc[i]
     leaderboard_extra = predictor.leaderboard(data=test_data, extra_info=True, extra_metrics=extra_metrics)
-
-    _assert_leaderboard_columns(predictor, leaderboard, leaderboard_extra)
-
-    _assert_evaluate_uses_data_label(predictor=predictor, data=test_data)
-
-    _assert_cached_data_is_processed(predictor=predictor, original_train_data=train_data)
-
     _assert_predict_dict_identical_to_predict(predictor=predictor, data=test_data)
     _assert_predict_proba_dict_identical_to_predict_proba(predictor=predictor, data=test_data)
     assert set(predictor.model_names()) == set(leaderboard["model"])
@@ -1037,3 +922,311 @@ def test_tabular_log_to_file():
 
     with pytest.raises(AssertionError):
         TabularPredictor.load_log()
+
+
+def test_evaluate_uses_current_data_labels():
+    """
+    边界测试：evaluate 必须用当前传入 data 的 label 和当前预测结果计算指标，
+    不能复用训练阶段标签或缓存数据。
+    
+    测试策略：
+    1. 训练一个简单模型
+    2. 创建测试数据，修改其标签列（故意让标签与预测结果不匹配）
+    3. 验证 evaluate 使用的是修改后的标签，而不是训练时的标签
+    """
+    dataset = "toy_binary_10"
+    train_data, test_data, dataset_info = FitHelper.load_dataset(dataset)
+    label = dataset_info["label"]
+    
+    savedir = "./datasets/test_evaluate_labels/"
+    shutil.rmtree(savedir, ignore_errors=True)
+    
+    predictor = TabularPredictor(label=label, path=savedir).fit(
+        train_data=train_data, hyperparameters={"DUMMY": {}}
+    )
+    
+    y_pred = predictor.predict(test_data)
+    
+    test_data_corrupted = test_data.copy()
+    unique_labels = test_data[label].unique()
+    if len(unique_labels) >= 2:
+        test_data_corrupted[label] = test_data[label].apply(
+            lambda x: unique_labels[1] if x == unique_labels[0] else unique_labels[0]
+        )
+    
+    eval_result_original = predictor.evaluate(test_data)
+    eval_result_corrupted = predictor.evaluate(test_data_corrupted)
+    
+    main_metric = predictor.eval_metric.name
+    assert main_metric in eval_result_original
+    assert main_metric in eval_result_corrupted
+    
+    assert eval_result_original[main_metric] != eval_result_corrupted[main_metric], (
+        "evaluate 应该使用传入数据的标签计算指标，而不是复用缓存的训练标签"
+    )
+    
+    y_pred_again = predictor.predict(test_data)
+    pd.testing.assert_series_equal(y_pred, y_pred_again)
+    
+    shutil.rmtree(predictor.path, ignore_errors=True)
+
+
+def test_leaderboard_extra_info_with_data():
+    """
+    边界测试：leaderboard(data=..., extra_info=True) 必须同时保留
+    trainer 侧 extra_info 字段和 score_debug 临时生成的 score_test、pred_time_test 字段。
+    
+    测试策略：
+    1. 训练一个简单模型
+    2. 调用 leaderboard(data=test_data, extra_info=True)
+    3. 验证返回的 DataFrame 同时包含：
+       - trainer 侧的 extra_info 字段（如 num_features, memory_size, num_ancestors 等）
+       - score_debug 生成的字段（score_test, pred_time_test, pred_time_test_marginal 等）
+    """
+    dataset = "toy_binary_10"
+    train_data, test_data, dataset_info = FitHelper.load_dataset(dataset)
+    label = dataset_info["label"]
+    
+    savedir = "./datasets/test_leaderboard_extra_info/"
+    shutil.rmtree(savedir, ignore_errors=True)
+    
+    predictor = TabularPredictor(label=label, path=savedir).fit(
+        train_data=train_data, hyperparameters={"DUMMY": {}}
+    )
+    
+    leaderboard_with_data_extra = predictor.leaderboard(data=test_data, extra_info=True)
+    
+    score_debug_columns = ["score_test", "pred_time_test", "pred_time_test_marginal"]
+    for col in score_debug_columns:
+        assert col in leaderboard_with_data_extra.columns, (
+            f"leaderboard(data=..., extra_info=True) 应该包含 score_debug 生成的列: {col}"
+        )
+    
+    extra_info_columns = [
+        "num_features", "num_models", "num_ancestors", "num_descendants",
+        "memory_size", "memory_size_min", "model_type",
+        "hyperparameters", "features", "fit_order"
+    ]
+    for col in extra_info_columns:
+        assert col in leaderboard_with_data_extra.columns, (
+            f"leaderboard(data=..., extra_info=True) 应该包含 trainer 侧的 extra_info 列: {col}"
+        )
+    
+    leaderboard_with_data_no_extra = predictor.leaderboard(data=test_data, extra_info=False)
+    for col in score_debug_columns:
+        assert col in leaderboard_with_data_no_extra.columns, (
+            f"leaderboard(data=..., extra_info=False) 也应该包含 score_debug 生成的列: {col}"
+        )
+    
+    for col in ["num_features", "num_models", "memory_size"]:
+        assert col not in leaderboard_with_data_no_extra.columns, (
+            f"leaderboard(data=..., extra_info=False) 不应该包含 extra_info 列: {col}"
+        )
+    
+    shutil.rmtree(predictor.path, ignore_errors=True)
+
+
+def test_leaderboard_extra_info_false_default_columns():
+    """
+    边界测试：leaderboard(extra_info=False) 默认列不能被新诊断字段污染。
+    
+    分别覆盖两种场景：
+    1. leaderboard(extra_info=False) - 不传 data 参数
+    2. leaderboard(data=..., extra_info=False) - 传入 data 参数
+    
+    测试策略：
+    1. 训练一个简单模型
+    2. 分别测试两种场景下的 extra_info=False
+    3. 明确断言期望列集合，不只是验证"不包含某些列"
+    """
+    dataset = "toy_binary_10"
+    train_data, test_data, dataset_info = FitHelper.load_dataset(dataset)
+    label = dataset_info["label"]
+    
+    savedir = "./datasets/test_leaderboard_default_columns/"
+    shutil.rmtree(savedir, ignore_errors=True)
+    
+    predictor = TabularPredictor(label=label, path=savedir).fit(
+        train_data=train_data, hyperparameters={"DUMMY": {}}
+    )
+    
+    expected_columns_no_data_extra_false = {
+        "model", "score_val", "eval_metric", "pred_time_val", "fit_time",
+        "pred_time_val_marginal", "fit_time_marginal", "stack_level",
+        "can_infer", "fit_order"
+    }
+    
+    score_debug_columns = {"score_test", "pred_time_test", "pred_time_test_marginal"}
+    expected_columns_with_data_extra_false = expected_columns_no_data_extra_false | score_debug_columns
+    
+    extra_info_columns_should_not_appear = {
+        "num_features", "num_models", "num_ancestors", "num_descendants",
+        "memory_size", "memory_size_min", "memory_size_w_ancestors",
+        "memory_size_min_w_ancestors", "num_models_w_ancestors",
+        "model_type", "hyperparameters", "hyperparameters_fit",
+        "ag_args_fit", "features", "child_model_type",
+        "child_hyperparameters", "child_hyperparameters_fit",
+        "child_ag_args_fit", "compile_time", "stopping_metric",
+        "ancestors", "descendants"
+    }
+    
+    leaderboard_no_extra_no_data = predictor.leaderboard(extra_info=False)
+    actual_columns_no_data_extra_false = set(leaderboard_no_extra_no_data.columns)
+    
+    assert actual_columns_no_data_extra_false == expected_columns_no_data_extra_false, (
+        f"场景1: leaderboard(extra_info=False) 列集合不匹配\n"
+        f"期望: {sorted(expected_columns_no_data_extra_false)}\n"
+        f"实际: {sorted(actual_columns_no_data_extra_false)}\n"
+        f"差异(期望有但实际没有): {expected_columns_no_data_extra_false - actual_columns_no_data_extra_false}\n"
+        f"差异(实际有但期望没有): {actual_columns_no_data_extra_false - expected_columns_no_data_extra_false}"
+    )
+    
+    leaderboard_with_extra_no_data = predictor.leaderboard(extra_info=True)
+    actual_columns_no_data_extra_true = set(leaderboard_with_extra_no_data.columns)
+    
+    for col in extra_info_columns_should_not_appear:
+        if col in actual_columns_no_data_extra_true:
+            assert col not in actual_columns_no_data_extra_false, (
+                f"场景1: extra_info 列 '{col}' 不应该出现在 leaderboard(extra_info=False) 中"
+            )
+    
+    leaderboard_no_extra_with_data = predictor.leaderboard(data=test_data, extra_info=False)
+    actual_columns_with_data_extra_false = set(leaderboard_no_extra_with_data.columns)
+    
+    assert actual_columns_with_data_extra_false == expected_columns_with_data_extra_false, (
+        f"场景2: leaderboard(data=..., extra_info=False) 列集合不匹配\n"
+        f"期望: {sorted(expected_columns_with_data_extra_false)}\n"
+        f"实际: {sorted(actual_columns_with_data_extra_false)}\n"
+        f"差异(期望有但实际没有): {expected_columns_with_data_extra_false - actual_columns_with_data_extra_false}\n"
+        f"差异(实际有但期望没有): {actual_columns_with_data_extra_false - expected_columns_with_data_extra_false}"
+    )
+    
+    leaderboard_with_extra_with_data = predictor.leaderboard(data=test_data, extra_info=True)
+    actual_columns_with_data_extra_true = set(leaderboard_with_extra_with_data.columns)
+    
+    for col in extra_info_columns_should_not_appear:
+        if col in actual_columns_with_data_extra_true:
+            assert col not in actual_columns_with_data_extra_false, (
+                f"场景2: extra_info 列 '{col}' 不应该出现在 leaderboard(data=..., extra_info=False) 中"
+            )
+    
+    for col in score_debug_columns:
+        assert col in actual_columns_with_data_extra_false, (
+            f"score_debug 列 '{col}' 应该出现在 leaderboard(data=..., extra_info=False) 中"
+        )
+        assert col not in actual_columns_no_data_extra_false, (
+            f"score_debug 列 '{col}' 不应该出现在 leaderboard(extra_info=False)（不传 data）中"
+        )
+    
+    shutil.rmtree(predictor.path, ignore_errors=True)
+
+
+def test_cache_data_returns_preprocessed_features():
+    """
+    边界测试：cache_data 保存/加载出的训练数据应是 Learner 预处理后的特征形态，
+    不能被误当作原始 train/test 数据来源。
+    
+    测试策略：
+    1. 构造包含多种预处理场景的数据集：
+       - 包含缺失值的列（会被 FillNaFeatureGenerator 填充）
+       - 包含唯一值列（会被 DropUniqueFeatureGenerator 丢弃）
+       - 包含重复列（会被 DropDuplicatesFeatureGenerator 丢弃）
+       - 包含类别型特征（可能被编码或转换 dtype）
+    2. 直接比较 load_data_internal() 得到的 X 与原始 train_data
+    3. 稳定断言：
+       - 内部数据 X 不包含 label 列
+       - 列集合、dtype 或缺失值处理结果与原始 train_data 至少存在一种稳定差异
+       - 不依赖偶然行为（如列被删除），而是验证预处理的稳定特征
+    """
+    label = "label"
+    savedir = "./datasets/test_cache_data_preprocessed/"
+    shutil.rmtree(savedir, ignore_errors=True)
+    
+    n_samples = 100
+    np.random.seed(42)
+    
+    train_data = pd.DataFrame({
+        "numeric_feature": np.random.randn(n_samples),
+        "numeric_with_nan": np.random.randn(n_samples),
+        "category_feature": np.random.choice(["A", "B", "C"], size=n_samples),
+        "all_same_value": [1.0] * n_samples,
+        "duplicate_col_1": np.random.randn(n_samples),
+        "duplicate_col_2": None,
+        label: np.random.choice([0, 1], size=n_samples)
+    })
+    
+    train_data.loc[0:10, "numeric_with_nan"] = np.nan
+    train_data["duplicate_col_2"] = train_data["duplicate_col_1"]
+    
+    original_feature_columns = set(train_data.columns) - {label}
+    original_has_nan_columns = {col for col in original_feature_columns if train_data[col].isna().any()}
+    original_dtypes = {col: train_data[col].dtype for col in original_feature_columns}
+    
+    predictor = TabularPredictor(label=label, path=savedir).fit(
+        train_data=train_data, hyperparameters={"DUMMY": {}}
+    )
+    
+    X_internal, y_internal = predictor.load_data_internal(data="train", return_X=True, return_y=True)
+    
+    assert X_internal is not None, "load_data_internal 应该返回特征数据"
+    assert y_internal is not None, "load_data_internal 应该返回标签数据"
+    
+    assert label not in X_internal.columns, (
+        f"内部数据 X 不应该包含 label 列 '{label}'，实际列: {list(X_internal.columns)}"
+    )
+    
+    internal_columns = set(X_internal.columns)
+    
+    has_column_change = (
+        len(internal_columns) != len(original_feature_columns) or
+        internal_columns != original_feature_columns
+    )
+    
+    has_dtype_change = False
+    for col in internal_columns:
+        if col in original_feature_columns:
+            if X_internal[col].dtype != original_dtypes[col]:
+                has_dtype_change = True
+                break
+    
+    has_missing_value_filled = False
+    for col in internal_columns:
+        if col in original_has_nan_columns:
+            if not X_internal[col].isna().any():
+                has_missing_value_filled = True
+                break
+    
+    has_preprocessing_evidence = has_column_change or has_dtype_change or has_missing_value_filled
+    
+    assert has_preprocessing_evidence, (
+        "load_data_internal() 返回的 X 应该是预处理后的数据，"
+        "但与原始 train_data 相比没有发现任何预处理证据。\n"
+        f"原始特征列数: {len(original_feature_columns)}, 内部特征列数: {len(internal_columns)}\n"
+        f"原始特征列: {sorted(original_feature_columns)}\n"
+        f"内部特征列: {sorted(internal_columns)}\n"
+        f"列集合变化: {has_column_change}\n"
+        f"dtype 变化: {has_dtype_change}\n"
+        f"缺失值填充: {has_missing_value_filled}"
+    )
+    
+    X_val_internal, y_val_internal = predictor.load_data_internal(data="val", return_X=True, return_y=True)
+    
+    assert X_val_internal is not None, "load_data_internal(data='val') 应该返回验证特征数据"
+    assert y_val_internal is not None, "load_data_internal(data='val') 应该返回验证标签数据"
+    
+    assert len(X_internal.columns) == len(X_val_internal.columns), (
+        f"训练数据内部列数 ({len(X_internal.columns)}) 应该等于验证数据内部列数 ({len(X_val_internal.columns)})"
+    )
+    assert set(X_internal.columns) == set(X_val_internal.columns), (
+        f"训练数据内部列应该等于验证数据内部列\n"
+        f"训练列: {sorted(set(X_internal.columns))}\n"
+        f"验证列: {sorted(set(X_val_internal.columns))}"
+    )
+    
+    y_pred_from_internal = predictor.predict(X_internal, transform_features=False)
+    assert len(y_pred_from_internal) == len(X_internal), (
+        f"使用 transform_features=False 预测的样本数 ({len(y_pred_from_internal)}) "
+        f"应该等于输入样本数 ({len(X_internal)})"
+    )
+    
+    shutil.rmtree(predictor.path, ignore_errors=True)
