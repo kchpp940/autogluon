@@ -75,6 +75,7 @@ from ..configs.pipeline_presets import (
     get_validation_and_stacking_method,
 )
 from ..configs.presets_configs import tabular_presets_alias, tabular_presets_dict
+from ..data_leakage import DataLeakageDetector, DataLeakageRisk, RiskLevel
 from ..learner import AbstractTabularLearner, DefaultLearner
 from ..registry import ag_model_registry
 from ..trainer.abstract_trainer import AbstractTabularTrainer
@@ -254,6 +255,9 @@ class TabularPredictor:
         self._sub_fits: list[str] = []
         self._stacked_overfitting_occurred: bool | None = None
         self._fit_strategy = None
+
+        self._data_leakage_risks: list[DataLeakageRisk] = []
+        self._data_leakage_overall_risk: RiskLevel = RiskLevel.LOW
 
         if log_to_file:
             self._setup_log_to_file(log_file_path=log_file_path)
@@ -1222,6 +1226,13 @@ class TabularPredictor:
         )
         infer_limit, infer_limit_batch_size = self._validate_infer_limit(
             infer_limit=infer_limit, infer_limit_batch_size=infer_limit_batch_size
+        )
+
+        self._detect_and_log_data_leakage(
+            train_data=train_data,
+            val_data=tuning_data,
+            test_data=test_data,
+            problem_type=inferred_problem_type if self.problem_type is None else self.problem_type,
         )
 
         # TODO: Temporary for v1.4. Make this more extensible for v1.5 by letting users make their own dynamic hyperparameters.
@@ -2832,6 +2843,9 @@ class TabularPredictor:
                 raise TypeError(f"TabularPredictor.evaluate() got an unexpected keyword argument '{key}'")
         self._assert_is_fit("evaluate")
         data = self._get_dataset(data)
+
+        self._check_data_leakage_for_evaluation(data=data, data_name="evaluation data")
+
         if decision_threshold is None:
             decision_threshold = self.decision_threshold
         if self.can_predict_proba:
@@ -3082,9 +3096,13 @@ class TabularPredictor:
                 raise TypeError(f"TabularPredictor.leaderboard() got an unexpected keyword argument '{key}'")
         self._assert_is_fit("leaderboard")
         data = self._get_dataset(data, allow_nan=True)
+
+        if data is not None:
+            self._check_data_leakage_for_evaluation(data=data, data_name="leaderboard test data")
+
         if decision_threshold is None:
             decision_threshold = self.decision_threshold
-        return self._learner.leaderboard(
+        leaderboard_df = self._learner.leaderboard(
             X=data,
             extra_info=extra_info,
             extra_metrics=extra_metrics,
@@ -3096,6 +3114,11 @@ class TabularPredictor:
             set_refit_score_to_parent=set_refit_score_to_parent,
             display=display,
         )
+
+        if extra_info:
+            leaderboard_df = self._add_data_leakage_info_to_leaderboard(leaderboard_df)
+
+        return leaderboard_df
 
     def learning_curves(self) -> tuple[dict, dict]:
         """
@@ -6198,6 +6221,135 @@ class TabularPredictor:
             else:
                 error_message = f"{error_message} `.{message_suffix}`."
             raise AssertionError(error_message)
+
+    def _detect_and_log_data_leakage(
+        self,
+        train_data: pd.DataFrame,
+        val_data: Optional[pd.DataFrame] = None,
+        test_data: Optional[pd.DataFrame] = None,
+        problem_type: Optional[str] = None,
+    ) -> list[DataLeakageRisk]:
+        try:
+            detector = DataLeakageDetector(
+                label_column=self.label,
+                problem_type=problem_type,
+                sample_weight_column=self.sample_weight,
+                groups_column=self.groups,
+            )
+
+            risks = detector.detect_all(
+                train_data=train_data,
+                val_data=val_data,
+                test_data=test_data,
+            )
+
+            self._data_leakage_risks = risks
+            self._data_leakage_overall_risk = DataLeakageDetector.get_overall_risk_level(risks)
+
+            if risks:
+                log_message = DataLeakageDetector.format_risks_for_log(risks)
+                logger.warning(log_message)
+            else:
+                logger.log(20, "Data leakage check passed: No significant risks detected.")
+
+            return risks
+
+        except Exception as e:
+            logger.warning(f"Data leakage detection failed with error: {e}")
+            logger.warning("Continuing training without data leakage checks.")
+            return []
+
+    @property
+    def _data_leakage_risk_summary(self) -> dict:
+        return {
+            "overall_risk": self._data_leakage_overall_risk.value,
+            "risks": DataLeakageDetector.risks_to_dict(self._data_leakage_risks),
+            "risk_counts": {
+                "critical": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.CRITICAL),
+                "high": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.HIGH),
+                "medium": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.MEDIUM),
+                "low": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.LOW),
+            },
+        }
+
+    def _check_data_leakage_for_evaluation(
+        self,
+        data: pd.DataFrame,
+        data_name: str = "data",
+    ) -> None:
+        try:
+            feature_columns = [
+                col
+                for col in data.columns
+                if col
+                not in [
+                    self.label,
+                    self.sample_weight,
+                    self.groups,
+                ]
+                if col is not None
+            ]
+
+            if not feature_columns:
+                return
+
+            duplicates = data.duplicated(subset=feature_columns, keep=False)
+            duplicate_count = duplicates.sum()
+            duplicate_ratio = duplicate_count / len(data) if len(data) > 0 else 0
+
+            if duplicate_ratio > 0.01:
+                logger.warning(
+                    f"[Data Leakage Warning] Found {duplicate_count} duplicate samples in {data_name} "
+                    f"({duplicate_ratio:.2%}). This may indicate data quality issues."
+                )
+
+            if self._data_leakage_risks:
+                critical_count = sum(
+                    1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.CRITICAL
+                )
+                high_count = sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.HIGH)
+
+                if critical_count > 0 or high_count > 0:
+                    logger.warning(
+                        f"[Data Leakage Reminder] Training data had {critical_count} CRITICAL and {high_count} HIGH "
+                        f"data leakage risks. These may impact the reliability of evaluation results. "
+                        f"Review the training logs for details."
+                    )
+
+            logger.debug(
+                f"[Data Leakage] Note: Cross-dataset leakage checks (train vs test overlap, train-test time leakage, etc.) "
+                f"cannot be performed during evaluate/leaderboard without access to original training data. "
+                f"Only within-dataset duplicate detection is available in this context."
+            )
+
+        except Exception as e:
+            logger.debug(f"Data leakage check during evaluation failed with error: {e}")
+
+    def _add_data_leakage_info_to_leaderboard(self, leaderboard_df: pd.DataFrame) -> pd.DataFrame:
+        risk_counts = {
+            "critical": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.CRITICAL),
+            "high": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.HIGH),
+            "medium": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.MEDIUM),
+            "low": sum(1 for r in self._data_leakage_risks if r.risk_level == RiskLevel.LOW),
+        }
+
+        leaderboard_df["data_leakage_risk_overall"] = self._data_leakage_overall_risk.value
+        leaderboard_df["data_leakage_risk_critical"] = risk_counts["critical"]
+        leaderboard_df["data_leakage_risk_high"] = risk_counts["high"]
+        leaderboard_df["data_leakage_risk_medium"] = risk_counts["medium"]
+        leaderboard_df["data_leakage_risk_low"] = risk_counts["low"]
+
+        if self._data_leakage_risks:
+            affected_columns = []
+            for risk in self._data_leakage_risks:
+                if risk.risk_level in [RiskLevel.CRITICAL, RiskLevel.HIGH]:
+                    affected_columns.extend(risk.affected_columns)
+            affected_columns = list(set(affected_columns))
+            leaderboard_df["data_leakage_affected_columns"] = str(affected_columns) if affected_columns else ""
+        else:
+            leaderboard_df["data_leakage_affected_columns"] = ""
+
+        return leaderboard_df
 
 
 def _safe_rmtree(path: str, retries: int = 5, delay: float = 0.5):
