@@ -155,6 +155,68 @@ class AbstractTabularLearner(AbstractLearner):
             return None
         return self.label_cleaner.cat_mappings_dependent_var[1]
 
+    def _prepare_eval_data(
+        self,
+        X: DataFrame,
+        y: Series = None,
+        *,
+        extra_metrics: list = None,
+        skip_score: bool = False,
+    ):
+        """
+        Prepares data for evaluation (used in score_debug).
+        
+        This is a dedicated evaluation-phase data processing path, distinct from fit-phase.
+        
+        Data flow:
+        1. Extract label from X if y is None
+        2. Extract sample_weight if weight_evaluation is enabled
+        3. Transform features using trained feature_generator
+        4. Transform labels using trained label_cleaner (if y is available)
+        
+        Parameters
+        ----------
+        X : DataFrame
+            Input features (may contain label column)
+        y : Series, optional
+            Labels, if already extracted
+        extra_metrics : list, optional
+            Extra metrics to compute (affects error_if_missing for label extraction)
+        skip_score : bool, default False
+            Whether to skip score computation (affects error_if_missing for label extraction)
+        
+        Returns
+        -------
+        X_transformed : DataFrame
+            Preprocessed features (after feature_generator.transform)
+        y : Series or None
+            Original labels (if available)
+        y_internal : Series or None
+            Transformed labels (after label_cleaner.transform)
+        sample_weight : Series or None
+            Sample weights (if weight_evaluation enabled)
+        """
+        if extra_metrics is None:
+            extra_metrics = []
+        
+        if y is None:
+            error_if_missing = extra_metrics or not skip_score
+            X, y = self.extract_label(X, error_if_missing=error_if_missing)
+        
+        sample_weight = None
+        if self.weight_evaluation:
+            X, sample_weight = extract_column(X, self.sample_weight)
+        
+        X_transformed = self.transform_features(X)
+        
+        y_internal = None
+        if y is not None:
+            self._validate_class_labels(y)
+            y_internal = self.label_cleaner.transform(y)
+            y_internal = y_internal.fillna(-1)
+        
+        return X_transformed, y, y_internal, sample_weight
+
     def fit(self, X: DataFrame, X_val: DataFrame = None, **kwargs):
         if self.is_fit:
             raise AssertionError("Learner is already fit.")
@@ -590,22 +652,13 @@ class AbstractTabularLearner(AbstractLearner):
             set_refit_score_to_parent=set_refit_score_to_parent,
             display=display,
         )
-        if extra_metrics is None:
-            extra_metrics = []
-        if y is None:
-            error_if_missing = extra_metrics or not skip_score
-            X, y = self.extract_label(X, error_if_missing=error_if_missing)
-        w = None
-        if self.weight_evaluation:
-            X, w = extract_column(X, self.sample_weight)
-
-        X = self.transform_features(X)
-        if y is not None:
-            self._validate_class_labels(y)
-            y_internal = self.label_cleaner.transform(y)
-            y_internal = y_internal.fillna(-1)
-        else:
-            y_internal = None
+        
+        X_transformed, y, y_internal, sample_weight = self._prepare_eval_data(
+            X=X,
+            y=y,
+            extra_metrics=extra_metrics,
+            skip_score=skip_score,
+        )
 
         trainer = self.load_trainer()
         scores = {}
@@ -615,7 +668,7 @@ class AbstractTabularLearner(AbstractLearner):
         all_trained_models_can_infer = trainer.get_model_names(models=all_trained_models, can_infer=True)
         all_trained_models_original = all_trained_models.copy()
         model_pred_proba_dict, pred_time_test_marginal = trainer.get_model_pred_proba_dict(
-            X=X, models=all_trained_models_can_infer, record_pred_time=True
+            X=X_transformed, models=all_trained_models_can_infer, record_pred_time=True
         )
 
         if compute_oracle:
@@ -627,8 +680,8 @@ class AbstractTabularLearner(AbstractLearner):
                 quantile_levels=self.quantile_levels,
             )
             ensemble_selection.fit(
-                predictions=pred_probas, labels=y_internal, identifiers=None, sample_weight=w
-            )  # TODO: Only fit non-nan
+                predictions=pred_probas, labels=y_internal, identifiers=None, sample_weight=sample_weight
+            )
 
             oracle_weights = ensemble_selection.weights_
             oracle_pred_time_start = time.time()
@@ -639,7 +692,7 @@ class AbstractTabularLearner(AbstractLearner):
             pred_time_test_marginal["OracleEnsemble"] = oracle_pred_time
             all_trained_models.append("OracleEnsemble")
 
-        scoring_args = dict(y=y, y_internal=y_internal, sample_weight=w)
+        scoring_args = dict(y=y, y_internal=y_internal, sample_weight=sample_weight)
 
         extra_scores = {}
         for model_name, y_pred_proba_internal in model_pred_proba_dict.items():
@@ -652,16 +705,17 @@ class AbstractTabularLearner(AbstractLearner):
                     decision_threshold=decision_threshold,
                     **scoring_args,
                 )
-            for metric in extra_metrics:
-                metric = get_metric(metric, self.problem_type, "leaderboard_metric")
-                if metric.name not in extra_scores:
-                    extra_scores[metric.name] = {}
-                extra_scores[metric.name][model_name] = self.score_with_pred_proba(
-                    y_pred_proba_internal=y_pred_proba_internal,
-                    metric=metric,
-                    decision_threshold=decision_threshold,
-                    **scoring_args,
-                )
+            if extra_metrics:
+                for metric in extra_metrics:
+                    metric = get_metric(metric, self.problem_type, "leaderboard_metric")
+                    if metric.name not in extra_scores:
+                        extra_scores[metric.name] = {}
+                    extra_scores[metric.name][model_name] = self.score_with_pred_proba(
+                        y_pred_proba_internal=y_pred_proba_internal,
+                        metric=metric,
+                        decision_threshold=decision_threshold,
+                        **scoring_args,
+                    )
 
         if extra_scores:
             series = []
@@ -676,7 +730,6 @@ class AbstractTabularLearner(AbstractLearner):
             extra_metrics_names = None
 
         pred_time_test = {}
-        # TODO: Add support for calculating pred_time_test_full for oracle_ensemble, need to copy graph from trainer and add oracle_ensemble to it with proper edges.
         for model in model_pred_proba_dict.keys():
             if model in all_trained_models_original:
                 base_model_set = trainer.get_minimum_model_set(model)
@@ -697,6 +750,52 @@ class AbstractTabularLearner(AbstractLearner):
                 pred_time_test[model] = None
                 pred_time_test_marginal[model] = None
 
+        return self._merge_score_debug_results_with_leaderboard(
+            scores=scores,
+            pred_time_test=pred_time_test,
+            pred_time_test_marginal=pred_time_test_marginal,
+            df_extra_scores=df_extra_scores,
+            extra_metrics_names=extra_metrics_names,
+            leaderboard_df=leaderboard_df,
+        )
+
+    def _merge_score_debug_results_with_leaderboard(
+        self,
+        scores: dict,
+        pred_time_test: dict,
+        pred_time_test_marginal: dict,
+        df_extra_scores: pd.DataFrame | None,
+        extra_metrics_names: list | None,
+        leaderboard_df: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """
+        Merges score_debug results (score_test, pred_time_test, etc.) with trainer leaderboard.
+        
+        This function combines:
+        1. Temporary computed fields: score_test, pred_time_test, pred_time_test_marginal
+        2. Extra metrics (if any)
+        3. Persisted leaderboard fields from trainer
+        
+        Parameters
+        ----------
+        scores : dict
+            Model name -> score_test mapping
+        pred_time_test : dict
+            Model name -> pred_time_test mapping
+        pred_time_test_marginal : dict
+            Model name -> pred_time_test_marginal mapping
+        df_extra_scores : DataFrame or None
+            Extra metrics DataFrame (if extra_metrics was provided)
+        extra_metrics_names : list or None
+            Names of extra metrics
+        leaderboard_df : DataFrame
+            Leaderboard from trainer.leaderboard()
+        
+        Returns
+        -------
+        DataFrame
+            Merged leaderboard with proper column ordering
+        """
         model_names_final = list(scores.keys())
         df = pd.DataFrame(
             data={
